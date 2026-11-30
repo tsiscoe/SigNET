@@ -13,7 +13,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use rand::{RngCore, rngs::OsRng};
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Argon2id memory cost: 64 MiB (65,536 KiB).
 pub const ARGON2_M_COST: u32 = 65_536;
@@ -89,7 +89,9 @@ pub fn generate_salt() -> [u8; SALT_LEN] {
 
 /// Generate a fresh RFC 8032 `Ed25519` authority signing keypair from the OS CSPRNG.
 pub fn generate_ed25519_keypair() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *seed);
+    SigningKey::from_bytes(&seed)
 }
 
 /// Sign arbitrary canonical bytes with an `Ed25519` [`SigningKey`] and return a 64-byte hex signature.
