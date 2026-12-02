@@ -827,28 +827,9 @@ pub fn enforce_vault_and_sidecar_acls(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `[CODEX-P0-03]`: Enforce strict owner-only filesystem ACLs (`icacls /inheritance:r` on Windows,
-/// `0700`/`0600` on Unix) and fail closed if permission application fails!
+/// `[CODEX-P0-03]`: Enforce strict owner-only Windows filesystem ACLs (`icacls /inheritance:r`)
+/// and fail closed if permission application fails!
 pub fn enforce_owner_only_acl(path: &Path, is_dir: bool) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if is_dir { 0o700 } else { 0o600 };
-        let perms = std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(path, perms)
-            .with_context(|| format!("failed to set mode {:o} on {}", mode, path.display()))?;
-        let applied = std::fs::metadata(path)?.permissions().mode() & 0o777;
-        if applied != mode {
-            return Err(anyhow!(
-                "effective Unix mode {:o} != expected {:o} on {}",
-                applied,
-                mode,
-                path.display()
-            ));
-        }
-    }
-
-    #[cfg(windows)]
     {
         let principal = resolve_windows_owner_principal()?;
         let grant_spec = if is_dir {

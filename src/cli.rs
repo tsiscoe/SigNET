@@ -19,7 +19,7 @@ pub struct Cli {
     #[arg(long, env = "SIGNET_PASSPHRASE", global = true)]
     pub passphrase: Option<String>,
 
-    /// Store or load the master passphrase from the OS native keyring (`windows-native`, `apple-native`, `linux-native`).
+    /// Store or load the master passphrase from Windows Credential Manager (`windows-native`).
     #[arg(long, global = true, default_value_t = false)]
     pub keyring: bool,
 

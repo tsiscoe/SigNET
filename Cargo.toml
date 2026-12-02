@@ -48,8 +48,8 @@ tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "process", 
 ratatui = "0.30"
 crossterm = "0.29"
 
-# OS Keyring (Pure-Rust Linux keyutils)
-keyring = { version = "3.6", features = ["windows-native", "apple-native", "linux-native"] }
+# Windows Credential Manager
+keyring = { version = "3.6", features = ["windows-native"] }
 
 # Utilities
 uuid = { version = "1.11", features = ["v4", "serde"] }
