@@ -11,17 +11,23 @@ use signet_firewall::{
     crypto::{
         constant_time_eq_32, generate_ed25519_keypair,
         token::{
-            CapabilityClaims, attenuate_capability_token, mint_capability_token,
-            verify_capability_token,
+            CapabilityClaims, attenuate_capability_token, attenuate_capability_token_from_seed,
+            mint_capability_token, mint_capability_token_from_seed, verify_capability_token,
+            verify_capability_token_from_bytes,
         },
     },
     ledger::{SignetLedger, enforce_owner_only_acl, enforce_vault_and_sidecar_acls},
-    policy::{PolicyEvaluator, verify_safe_path_subset},
+    policy::{
+        PolicyEvaluator,
+        honeytoken::{HoneytokenGuard, is_valid_honeytoken},
+        verify_safe_path_subset,
+    },
     proxy::{
-        BoundedLineResult, CancelSafeLineReader, ClientFrameAction, compute_scrubbed_env_keys,
-        is_sensitive_env_key, parse_strict_json_no_dup_keys, process_client_jsonrpc_line,
-        read_bounded_jsonrpc_line, verify_server_tools_list_payload,
-        verify_server_tools_list_payload_with_mode,
+        BoundedLineResult, CancelSafeLineReader, ClientFrameAction, ServerFrameAction,
+        compute_scrubbed_env_keys, is_sensitive_env_key, parse_strict_json_no_dup_keys,
+        process_client_jsonrpc_line, read_bounded_jsonrpc_line,
+        screen_client_jsonrpc_frame_with_honeytokens, screen_server_jsonrpc_frame,
+        verify_server_tools_list_payload, verify_server_tools_list_payload_with_mode,
     },
     tui::{
         SignetTuiApp,
@@ -982,4 +988,147 @@ proptest! {
         tampered.push(replacement);
         prop_assert!(verify_capability_token(&vk, &tampered).is_err());
     }
+}
+
+#[test]
+fn test_honeytoken_guard_crl_revocation_env_scrubbing_and_byte_boundary_tokens() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("signet.db");
+    let ledger = SignetLedger::open_with_passphrase(&db_path, b"signet-ht-pass", true).unwrap();
+
+    // 1. Verify version-immune Ed25519 byte-boundary helpers
+    let sk = generate_ed25519_keypair();
+    let seed = sk.to_bytes();
+    let vk_bytes = sk.verifying_key().to_bytes();
+    let claims = CapabilityClaims::new(
+        "agent-worker-01",
+        vec!["read_file".to_string()],
+        vec![],
+        vec!["/workspace/safe".to_string()],
+        vec![],
+        60,
+        30,
+    );
+    let raw_tok = mint_capability_token_from_seed(&seed, &claims).unwrap();
+    let verified = verify_capability_token_from_bytes(&vk_bytes, &raw_tok).unwrap();
+    assert_eq!(verified.claims.subject, "agent-worker-01");
+    let child_raw = attenuate_capability_token_from_seed(
+        &seed,
+        &verified,
+        "agent-sub-01",
+        vec!["read_file".to_string()],
+        vec![],
+        vec!["/workspace/safe/sub".to_string()],
+        10,
+        10,
+    )
+    .unwrap();
+    let child_verified = verify_capability_token_from_bytes(&vk_bytes, &child_raw).unwrap();
+    assert_eq!(child_verified.claims.subject, "agent-sub-01");
+
+    // 2. Verify Gans invariant env-var scrubbing for private honeytoken registries
+    for env_name in [
+        "SIGNET_HONEYTOKENS_FILE",
+        "PRAETOR_HONEYTOKENS_FILE",
+        "HONEYTOKENS_SECRET",
+        "TAGGANT_AUTOPSY_KEY",
+        "TAGGANT_PASSPHRASE",
+    ] {
+        assert!(is_sensitive_env_key(env_name));
+    }
+    let scrubbed = compute_scrubbed_env_keys(["PATH", "SIGNET_HONEYTOKENS_FILE"]);
+    assert!(scrubbed.contains(&"SIGNET_HONEYTOKENS_FILE".to_string()));
+    assert!(scrubbed.contains(&"HONEYTOKENS_SECRET".to_string()));
+
+    // 3. HoneytokenGuard token hygiene & DFA scanning
+    assert!(!is_valid_honeytoken("short"));
+    assert!(!is_valid_honeytoken("bad/slash_tok"));
+    let fake_key = "sk-proj-TestTaggantCanary000000000000000000000000000000000000000000000000000000000000000001";
+    let guard_echo = HoneytokenGuard::from_token_lines(fake_key, true).unwrap();
+    let guard_no_echo = HoneytokenGuard::from_token_lines(fake_key, false).unwrap();
+
+    // Clean server response passes through untouched
+    let clean_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "result": { "content": [{ "type": "text", "text": "README contents ok" }] }
+    })
+    .to_string();
+    match screen_server_jsonrpc_frame(&ledger, &verified, "fs-mcp", &clean_resp, &guard_echo)
+        .unwrap()
+    {
+        ServerFrameAction::Forward(out) => assert_eq!(out, clean_resp),
+        ServerFrameAction::BlockWithJsonRpcError(_) => panic!("clean frame must forward"),
+    }
+
+    // Client frame carrying a honeytoken in arguments is blocked before reaching child MCP server
+    let eval = PolicyEvaluator::new();
+    let poisoned_call = json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": { "name": "read_file", "arguments": { "path": "/workspace/safe/a.txt", "note": fake_key } }
+    })
+    .to_string();
+    match screen_client_jsonrpc_frame_with_honeytokens(
+        &ledger,
+        &eval,
+        &child_verified,
+        "fs-mcp",
+        &poisoned_call,
+        Some(&guard_no_echo),
+    )
+    .unwrap()
+    {
+        ClientFrameAction::RejectWithJsonRpcError(err_json) => {
+            assert!(err_json.contains("-32001"));
+            assert!(!err_json.contains(fake_key));
+        }
+        ClientFrameAction::Forward(_) => panic!("client frame with honeytoken must be blocked"),
+    }
+    assert!(
+        ledger
+            .is_capability_revoked(&child_verified)
+            .unwrap()
+            .is_some(),
+        "honeytoken hit must immediately revoke child capability in CRL"
+    );
+
+    // Server response leaking a honeytoken blocks with poison-echo AND revokes parent capability
+    let dirty_resp = json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "result": { "content": [{ "type": "text", "text": format!("OPENAI_API_KEY={fake_key}") }] }
+    })
+    .to_string();
+    match screen_server_jsonrpc_frame(&ledger, &verified, "fs-mcp", &dirty_resp, &guard_echo)
+        .unwrap()
+    {
+        ServerFrameAction::BlockWithJsonRpcError(err_json) => {
+            assert!(err_json.contains("\"id\":77"));
+            assert!(err_json.contains("-32001"));
+            assert!(err_json.contains("canary-1"));
+            assert!(err_json.contains(fake_key));
+        }
+        ServerFrameAction::Forward(_) => panic!("dirty server response must be blocked"),
+    }
+    assert!(
+        ledger.is_capability_revoked(&verified).unwrap().is_some(),
+        "honeytoken hit must immediately revoke active capability in CRL"
+    );
+
+    // Audit log must remain Merkle-valid and contain ZERO raw honeytoken bytes
+    assert!(ledger.verify_merkle_chain().unwrap().valid);
+    let conn = Connection::open(&db_path).unwrap();
+    let count_raw: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM merkle_audit_log WHERE reason LIKE ?1 OR args_blake3 LIKE ?1) + (SELECT COUNT(*) FROM revoked_tokens WHERE reason LIKE ?1)",
+            [format!("%{fake_key}%")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count_raw, 0,
+        "SQLite ledger must never store raw honeytokens"
+    );
 }

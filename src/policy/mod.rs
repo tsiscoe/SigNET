@@ -3,6 +3,7 @@
 //! regex deny-lists (`WP-6`), and full-lineage Sybil-resistant sliding-window rate limits
 //! (`[SEC-04]` + `[CODEX-P0-01]`).
 
+pub mod honeytoken;
 pub mod pin;
 
 use std::collections::HashMap;

@@ -2017,6 +2017,7 @@ checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 name = "signet-firewall"
 version = "0.4.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "base64 0.23.1",

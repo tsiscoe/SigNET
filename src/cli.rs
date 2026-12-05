@@ -62,6 +62,14 @@ pub enum Commands {
         #[arg(long, default_value_t = false)]
         strict_pins: bool,
 
+        /// Optional private `tokens.txt` honeytokens file for broker-level MCP frame screening.
+        #[arg(long, env = "SIGNET_HONEYTOKENS_FILE")]
+        honeytokens: Option<PathBuf>,
+
+        /// Omit matched honeytokens from JSON-RPC error messages (disables subagent poison-echo).
+        #[arg(long, default_value_t = false)]
+        no_echo_token: bool,
+
         /// Child MCP server command and arguments (after `--`).
         #[arg(last = true, required = true)]
         cmd: Vec<String>,

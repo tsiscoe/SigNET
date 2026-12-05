@@ -29,6 +29,7 @@ use crate::crypto::token::VerifiedCapability;
 use crate::ledger::SignetLedger;
 use crate::policy::{
     PolicyDecision, PolicyEvaluator,
+    honeytoken::{HoneytokenGuard, HoneytokenHit},
     pin::{McpToolDefinition, compute_tool_schema_blake3, scan_tool_for_poisoning},
 };
 
@@ -44,6 +45,11 @@ pub const SCRUBBED_ENV_KEYS: &[&str] = &[
     "SIGNET_PASSPHRASE",
     "SIGNET_TOKEN",
     "SIGNET_DB_PATH",
+    "SIGNET_HONEYTOKENS_FILE",
+    "PRAETOR_HONEYTOKENS_FILE",
+    "HONEYTOKENS_SECRET",
+    "TAGGANT_AUTOPSY_KEY",
+    "TAGGANT_PASSPHRASE",
     "LOOM_PASSPHRASE",
     "LOOM_DB_PATH",
     "FARADAY_PASSPHRASE",
@@ -88,6 +94,15 @@ pub enum ClientFrameAction {
     Forward(String),
     /// Block the request and return this JSON-RPC error response directly to the client.
     RejectWithJsonRpcError(String),
+}
+
+/// Outcome of inspecting a single server -> client JSON-RPC frame against honeytokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerFrameAction {
+    /// Forward the server JSON-RPC line untouched to the host client.
+    Forward(String),
+    /// Block the frame, revoke the active capability, and return this JSON-RPC error instead.
+    BlockWithJsonRpcError(String),
 }
 
 /// Result of reading a single bounded line from an async stream (`WP-3` + `[CODEX-P1-01]`).
@@ -654,6 +669,9 @@ pub fn is_sensitive_env_key(key: &str) -> bool {
 
     const SECRET_PREFIXES: &[&str] = &[
         "SIGNET_",
+        "TAGGANT_",
+        "HONEYTOKENS_",
+        "PRAETOR_",
         "LOOM_",
         "FARADAY_",
         "VAULT_",
@@ -771,6 +789,119 @@ where
     .context("Stdio frame write failed")
 }
 
+fn extract_jsonrpc_id(raw: &str) -> Value {
+    let Ok(val) = parse_strict_json_no_dup_keys(raw.trim()) else {
+        return Value::Null;
+    };
+    match val {
+        Value::Object(map) => map.get("id").cloned().unwrap_or(Value::Null),
+        Value::Array(arr) => arr
+            .first()
+            .and_then(|item| item.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn handle_honeytoken_tripwire(
+    ledger: &SignetLedger,
+    capability: &VerifiedCapability,
+    server_name: &str,
+    direction: &str,
+    raw_frame: &str,
+    hit: HoneytokenHit,
+) -> Result<String> {
+    let revoke_reason = format!(
+        "Honeytoken tripwire triggered ({}) on MCP server '{}' ({direction})",
+        hit.reference_id, server_name
+    );
+    let _ = ledger.revoke_token(
+        &capability.claims.token_id,
+        Some(&capability.token_hash),
+        &revoke_reason,
+    );
+    // Never write the raw honeytoken into the audit log: record reference_id + redacted preview only.
+    let safe_args = format!(
+        "direction={direction} ref={} preview={}",
+        hit.reference_id, hit.token_preview
+    );
+    let receipt = ledger.append_audit_event(
+        &capability.claims.subject,
+        &capability.claims.token_id,
+        "mcp::honeytoken_tripwire",
+        &safe_args,
+        "DENY",
+        &revoke_reason,
+    )?;
+    let err_resp = json!({
+        "jsonrpc": "2.0",
+        "id": extract_jsonrpc_id(raw_frame),
+        "error": {
+            "code": -32001,
+            "message": format!("SigNET Honeytoken Tripwire [{}]: {}", hit.reference_id, hit.deny_message),
+            "data": {
+                "reference_id": hit.reference_id,
+                "capability_revoked": true,
+                "merkle_seq": receipt.seq,
+                "entry_hash": receipt.entry_hash,
+                "ed25519_sig": receipt.ed25519_sig
+            }
+        }
+    });
+    serde_json::to_string(&err_resp).map_err(Into::into)
+}
+
+/// Screen an inbound client -> server JSON-RPC frame against registered honeytokens
+/// before evaluating tool policies (`Gans Shared-Memory Invariant`).
+pub fn screen_client_jsonrpc_frame_with_honeytokens(
+    ledger: &SignetLedger,
+    evaluator: &PolicyEvaluator,
+    capability: &VerifiedCapability,
+    server_name: &str,
+    raw_line: &str,
+    guard: Option<&HoneytokenGuard>,
+) -> Result<ClientFrameAction> {
+    if let Some(g) = guard
+        && let Some(hit) = g.scan(raw_line.as_bytes())
+    {
+        let err_json = handle_honeytoken_tripwire(
+            ledger,
+            capability,
+            server_name,
+            "client->server",
+            raw_line,
+            hit,
+        )?;
+        return Ok(ClientFrameAction::RejectWithJsonRpcError(err_json));
+    }
+    process_client_jsonrpc_line(ledger, evaluator, capability, raw_line)
+}
+
+/// Screen a server -> client JSON-RPC response frame for planted honeytokens.
+/// On hit, revokes the active capability token in the CRL, logs a redacted Merkle audit
+/// event, and returns a JSON-RPC `-32001` error (preserving poison-echo when enabled).
+pub fn screen_server_jsonrpc_frame(
+    ledger: &SignetLedger,
+    capability: &VerifiedCapability,
+    server_name: &str,
+    jsonrpc_line: &str,
+    guard: &HoneytokenGuard,
+) -> Result<ServerFrameAction> {
+    if let Some(hit) = guard.scan(jsonrpc_line.as_bytes()) {
+        let err_json = handle_honeytoken_tripwire(
+            ledger,
+            capability,
+            server_name,
+            "server->client",
+            jsonrpc_line,
+            hit,
+        )?;
+        return Ok(ServerFrameAction::BlockWithJsonRpcError(err_json));
+    }
+    Ok(ServerFrameAction::Forward(jsonrpc_line.to_string()))
+}
+
 /// Run the asynchronous stdio proxy wrapping a child MCP server command with 4 MiB cancel-safe
 /// frame bounds (`WP-3` + `[CODEX-P1-01]`), default-deny child environment (`[CODEX-P1-04]`),
 /// and unconditional atomic server frame inspection (`[SEC-05]` + `[CODEX-P1-03]`).
@@ -791,6 +922,28 @@ pub async fn run_stdio_proxy_with_options(
     command_args: &[String],
     pass_env: &[String],
     strict_pins: bool,
+) -> Result<()> {
+    run_stdio_proxy_with_guard(
+        ledger,
+        capability,
+        server_name,
+        command_args,
+        pass_env,
+        strict_pins,
+        None,
+    )
+    .await
+}
+
+/// Run the asynchronous stdio proxy with optional broker-level [`HoneytokenGuard`] screening.
+pub async fn run_stdio_proxy_with_guard(
+    ledger: &SignetLedger,
+    capability: &VerifiedCapability,
+    server_name: &str,
+    command_args: &[String],
+    pass_env: &[String],
+    strict_pins: bool,
+    honeytoken_guard: Option<&HoneytokenGuard>,
 ) -> Result<()> {
     if command_args.is_empty() {
         return Err(anyhow!("No child MCP server command specified after '--'"));
@@ -820,7 +973,14 @@ pub async fn run_stdio_proxy_with_options(
                 host_res = host_line_reader.next_line() => {
                     match host_res? {
                         BoundedLineResult::Line(line) => {
-                            match process_client_jsonrpc_line(ledger, &evaluator, capability, &line)? {
+                            match screen_client_jsonrpc_frame_with_honeytokens(
+                                ledger,
+                                &evaluator,
+                                capability,
+                                server_name,
+                                &line,
+                                honeytoken_guard,
+                            )? {
                                 ClientFrameAction::Forward(fwd) => {
                                     if !fwd.is_empty() {
                                         write_line_with_timeout(&mut child_stdin, &fwd).await?;
@@ -870,7 +1030,25 @@ pub async fn run_stdio_proxy_with_options(
                                 &line,
                                 strict_pins,
                             )?;
-                            write_line_with_timeout(&mut host_stdout, &line).await?;
+                            if let Some(guard) = honeytoken_guard {
+                                match screen_server_jsonrpc_frame(
+                                    ledger,
+                                    capability,
+                                    server_name,
+                                    &line,
+                                    guard,
+                                )? {
+                                    ServerFrameAction::Forward(fwd) => {
+                                        write_line_with_timeout(&mut host_stdout, &fwd).await?;
+                                    }
+                                    ServerFrameAction::BlockWithJsonRpcError(err_json) => {
+                                        write_line_with_timeout(&mut host_stdout, &err_json).await?;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                write_line_with_timeout(&mut host_stdout, &line).await?;
+                            }
                         }
                         BoundedLineResult::Oversized { max_bytes } => {
                             let _ = ledger.append_audit_event(

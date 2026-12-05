@@ -322,6 +322,51 @@ pub fn attenuate_capability_token(
     mint_capability_token(signing_key, &child_claims)
 }
 
+/// Mint and sign a capability token from a raw 32-byte Ed25519 signing seed.
+/// Enables version-immune FFI/workspace interop without exposing `ed25519_dalek` types.
+pub fn mint_capability_token_from_seed(
+    seed: &[u8; 32],
+    claims: &CapabilityClaims,
+) -> Result<String> {
+    let sk = SigningKey::from_bytes(seed);
+    mint_capability_token(&sk, claims)
+}
+
+/// Verify a capability token against a raw 32-byte Ed25519 verifying key.
+pub fn verify_capability_token_from_bytes(
+    verifying_key_bytes: &[u8; 32],
+    raw_token: &str,
+) -> Result<VerifiedCapability> {
+    let vk = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| anyhow!("invalid Ed25519 verifying key bytes: {e}"))?;
+    verify_capability_token(&vk, raw_token)
+}
+
+/// Attenuate a verified parent capability token using a raw 32-byte Ed25519 signing seed.
+#[allow(clippy::too_many_arguments)]
+pub fn attenuate_capability_token_from_seed(
+    seed: &[u8; 32],
+    parent: &VerifiedCapability,
+    child_subject: impl Into<String>,
+    narrowed_allow_tools: Vec<String>,
+    extra_deny_tools: Vec<String>,
+    narrowed_paths: Vec<String>,
+    max_calls_per_minute: u32,
+    ttl_mins: i64,
+) -> Result<String> {
+    let sk = SigningKey::from_bytes(seed);
+    attenuate_capability_token(
+        &sk,
+        parent,
+        child_subject,
+        narrowed_allow_tools,
+        extra_deny_tools,
+        narrowed_paths,
+        max_calls_per_minute,
+        ttl_mins,
+    )
+}
+
 fn build_signing_message(b64_payload: &str) -> Vec<u8> {
     let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + b64_payload.len());
     msg.extend_from_slice(SIGNING_DOMAIN);

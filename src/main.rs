@@ -12,8 +12,8 @@ use signet_firewall::{
         verify_capability_token,
     },
     ledger::{SignetLedger, default_ledger_path},
-    policy::{PolicyDecision, PolicyEvaluator},
-    proxy::{parse_strict_json_no_dup_keys, run_stdio_proxy_with_options},
+    policy::{PolicyDecision, PolicyEvaluator, honeytoken::HoneytokenGuard},
+    proxy::{parse_strict_json_no_dup_keys, run_stdio_proxy_with_guard},
     tui::{SignetTuiApp, run_interactive_tui},
 };
 
@@ -126,16 +126,23 @@ async fn main() -> Result<()> {
             server_name,
             pass_env,
             strict_pins,
+            honeytokens,
+            no_echo_token,
             cmd,
         } => {
             let verified = verify_capability_token(ledger.verifying_key(), &token)?;
-            run_stdio_proxy_with_options(
+            let guard = honeytokens
+                .as_deref()
+                .map(|path| HoneytokenGuard::from_file(path, !no_echo_token))
+                .transpose()?;
+            run_stdio_proxy_with_guard(
                 &ledger,
                 &verified,
                 &server_name,
                 &cmd,
                 &pass_env,
                 strict_pins,
+                guard.as_ref(),
             )
             .await?;
         }
