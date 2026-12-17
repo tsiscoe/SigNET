@@ -122,7 +122,20 @@ $SUB_TOKEN = .\target\release\signet.exe token attenuate `
 
 `VERIFY:` `signet.exe token inspect --token $SUB_TOKEN` confirms the narrowed scope and clamped expiration.
 
-### Step 6: Run an MCP server behind the stdio firewall proxy (ETA: 1–2 min)
+### Step 6: Bootstrap tool pins, then run an MCP server behind the strict stdio firewall proxy (ETA: 1–2 min)
+
+First, run a trusted bootstrap session **without** `--strict-pins` so Trust-On-First-Use (TOFU) records the initial `tools/list` BLAKE3 digests, then inspect and approve the pinned digests before enforcing strict mode:
+
+```powershell
+.\target\release\signet.exe proxy `
+  --keyring `
+  --token $TOKEN `
+  --server-name "filesystem-mcp" `
+  -- npx -y @modelcontextprotocol/server-filesystem C:\GitHome\workspace
+.\target\release\signet.exe pin list --json
+```
+
+`VERIFY:` `pin list --json` returns valid JSON listing the expected tool names and BLAKE3 digests. Once reviewed, relaunch with `--strict-pins` so any unpinned or modified tool is rejected:
 
 ```powershell
 .\target\release\signet.exe proxy `
@@ -133,13 +146,7 @@ $SUB_TOKEN = .\target\release\signet.exe token attenuate `
   -- npx -y @modelcontextprotocol/server-filesystem C:\GitHome\workspace
 ```
 
-`VERIFY:` Proxy starts cleanly on stdio; any unpinned tool in `tools/list` is rejected when `--strict-pins` is active. To inspect pinned tool digests:
-
-```powershell
-.\target\release\signet.exe pin list --json
-```
-
-`VERIFY:` Output returns valid JSON listing pinned tool names and BLAKE3 digests.
+`VERIFY:` Proxy starts cleanly on stdio; any unpinned tool in `tools/list` is rejected when `--strict-pins` is active.
 
 ### Step 7: Evaluate a single PreToolUse gate call (ETA: 15 sec)
 
@@ -148,7 +155,7 @@ $SUB_TOKEN = .\target\release\signet.exe token attenuate `
   --keyring `
   --token $TOKEN `
   --tool "read_file" `
-  --args '{"path":"C:\GitHome\workspace\README.md"}'
+  --args '{"path":"C:\\GitHome\\workspace\\README.md"}'
 ```
 
 `VERIFY:` Allowed invocation exits `0` and appends a signed Merkle receipt; denied tool or path exits non-zero.
@@ -190,11 +197,11 @@ $SUB_TOKEN = .\target\release\signet.exe token attenuate `
 2. Inspect `.\target\release\signet.exe pin list --json` and compare the upstream MCP server package version before re-pinning.
 
 ### Destructive Vault Reset (Last Resort)
-1. Back up the existing vault before removal:
+1. Stop all active `signet.exe` proxy/CLI processes so SQLite checkpoints `signet.db-wal` into `signet.db` (or use SQLite's online `.backup` command), then copy the vault and any remaining WAL/SHM sidecars:
    ```powershell
-   Copy-Item "$env:APPDATA\signet\signet.db" "$env:APPDATA\signet\signet.db.bak"
+   Copy-Item "$env:APPDATA\signet\signet.db*" "$env:APPDATA\signet\backup\"
    ```
-   `VERIFY:` Backup file exists and is non-empty.
+   `VERIFY:` The backed-up `signet.db` passes `.\target\release\signet.exe --db "$env:APPDATA\signet\backup\signet.db" --keyring audit --json` before any original vault files are removed.
 2. Re-run `signet.exe init --keyring` on a clean path if authority key rotation is required.
 
 ---
