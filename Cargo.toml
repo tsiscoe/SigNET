@@ -56,7 +56,7 @@ keyring = { version = "3.6", features = ["windows-native"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7.0"
-rpassword = "7.3"
+rpassword = "8.0"
 
 [dev-dependencies]
 tempfile = "3.14"
